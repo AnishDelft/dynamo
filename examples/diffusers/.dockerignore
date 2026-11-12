@@ -4,6 +4,8 @@
 # Local outputs
 outputs
 outputs_video
+aitune/flux-artifacts/
+aitune/precision-results/
 
 # Python caches
 __pycache__

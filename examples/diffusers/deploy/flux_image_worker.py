@@ -15,8 +15,11 @@
 # limitations under the License.
 """FLUX.2-klein diffusers example worker for Dynamo's /v1/images endpoints.
 
+The worker defaults to eager execution. Use --torch-compile to compile at startup
+or --artifact-dir to load a transformer tuned offline.
 Serves text-to-image and image-to-image (reference-image editing) from a single
-``Flux2KleinPipeline``, with a BF16 or NVFP4 (``--precision nvfp4``) transformer.
+``Flux2KleinPipeline``, with a BF16, FP16, FP8, or NVFP4 transformer.
+``--precision fp4`` is an alias for ``nvfp4``. The text encoder and VAE stay BF16.
 It registers as ``ModelType.Images`` so the stock Dynamo frontend exposes:
 
 * ``POST /v1/images/generations`` -- text-to-image, or image-to-image when the
@@ -42,10 +45,22 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from functools import partial
+from pathlib import Path
 from typing import Any
 
 import torch
 import uvloop
+from flux_precision import (
+    DEFAULT_GUIDANCE_SCALE,
+    DEFAULT_MAX_IMAGE_SIDE,
+    DEFAULT_MAX_NUM_INFERENCE_STEPS,
+    DEFAULT_MODEL,
+    DEFAULT_NUM_INFERENCE_STEPS,
+    DEFAULT_SIZE,
+    PRECISIONS,
+    load_pipeline,
+    parse_size,
+)
 from PIL import Image
 
 from dynamo.common.multimodal import ImageLoader
@@ -67,16 +82,6 @@ from dynamo.runtime import DistributedRuntime, dynamo_endpoint
 
 logger = logging.getLogger(__name__)
 
-DEFAULT_MODEL = "black-forest-labs/FLUX.2-klein-4B"
-NVFP4_REPO = "black-forest-labs/FLUX.2-klein-4b-nvfp4"
-NVFP4_FILE = "flux-2-klein-4b-nvfp4.safetensors"
-DEFAULT_SIZE = "1024x1024"
-DEFAULT_NUM_INFERENCE_STEPS = 4
-DEFAULT_GUIDANCE_SCALE = 1.0
-DEFAULT_MAX_IMAGE_SIDE = 2048
-DEFAULT_MAX_NUM_INFERENCE_STEPS = 50
-# Flux2 packs 2x2 latent patches on an 8x VAE, so sides must be multiples of 16.
-SIZE_MULTIPLE = 16
 SUPPORTED_OUTPUT_FORMATS = {"png": "PNG", "jpeg": "JPEG", "webp": "WEBP"}
 TORCH_COMPILE_MODE_CHOICES = ("default", "reduce-overhead", "max-autotune")
 
@@ -95,23 +100,27 @@ def _get_worker_namespace() -> str:
 
 
 class FluxImageBackend:
+    """Serve one FLUX pipeline, serializing GPU work on a dedicated thread."""
+
     def __init__(self, args: argparse.Namespace) -> None:
+        """Set up model identity, reference-image loading, and the inference thread."""
         self.args = args
         self.model_name: str = args.served_model_name or args.model
-        self.pipe: Any = None
         self.supports_edit = False
+        self.pipe: Any = None
         self._image_loader = ImageLoader()
         self._executor = ThreadPoolExecutor(max_workers=1)
         self._request_task: asyncio.Task[dict[str, Any]] | None = None
 
     async def initialize_model(self) -> None:
+        """Load the selected transformer and warm the supported request modes."""
         loop = asyncio.get_running_loop()
         self.pipe = await loop.run_in_executor(self._executor, self._load)
-        if self.args.warmup > 0:
+        if self.args.warmup:
             await loop.run_in_executor(self._executor, self._warmup)
-        logger.info("Pipeline ready (%s)", self.model_name)
 
     async def close(self) -> None:
+        """Drain an in-flight request before shutting down the inference thread."""
         if self._request_task is not None:
             await asyncio.gather(self._request_task, return_exceptions=True)
         await asyncio.to_thread(self._executor.shutdown, wait=True)
@@ -122,29 +131,16 @@ class FluxImageBackend:
             task.exception()
 
     def _load(self) -> Any:
-        from diffusers import Flux2KleinPipeline
+        """Load the pipeline and apply the requested execution mode."""
+        if self.args.artifact_dir:
+            from flux_artifacts import load_artifact, validate_artifact
 
-        if self.args.precision == "nvfp4":
-            # NVFP4 transformer (Blackwell FP4 tensor cores); the text encoder
-            # and VAE stay BF16 and come from the base model.
-            from huggingface_hub import hf_hub_download
-            from nvfp4_loader import build_nvfp4_transformer
-
-            logger.info("Loading NVFP4 transformer from %s", NVFP4_REPO)
-            checkpoint = hf_hub_download(NVFP4_REPO, NVFP4_FILE)
-            transformer = build_nvfp4_transformer(checkpoint, self.args.model)
-            pipe = Flux2KleinPipeline.from_pretrained(
-                self.args.model, transformer=transformer, torch_dtype=torch.bfloat16
-            )
-        else:
-            logger.info("Loading %s", self.args.model)
-            pipe = Flux2KleinPipeline.from_pretrained(
-                self.args.model, torch_dtype=torch.bfloat16
-            )
-        pipe = pipe.to("cuda")
-        pipe.set_progress_bar_config(disable=True)
-
-        if self.args.torch_compile:
+            manifest = self.args.manifest
+            validate_artifact(self.args.artifact_dir, manifest)
+        pipe = load_pipeline(self.args.model, self.args.precision)
+        if self.args.artifact_dir:
+            load_artifact(pipe, self.args.artifact_dir, manifest)
+        elif self.args.torch_compile:
             logger.info(
                 "torch.compile(transformer.forward, mode=%s)",
                 self.args.torch_compile_mode,
@@ -160,19 +156,14 @@ class FluxImageBackend:
                 torch._dynamo.config.cache_size_limit, 16
             )
 
-        # Fail at startup, not on the first edit request, if this diffusers
-        # build's pipeline does not accept a reference image.
         self.supports_edit = "image" in inspect.signature(pipe.__call__).parameters
         if not self.supports_edit:
-            logger.warning(
-                "%s.__call__ has no `image` parameter; serving text-to-image only",
-                type(pipe).__name__,
-            )
+            logger.warning("This pipeline supports text-to-image generation only")
         return pipe
 
     def _warmup(self) -> None:
-        """Pay the torch.compile cost for both t2i and i2i before serving."""
-        width, height = self._parse_size(self.args.default_size)
+        """Warm generation and editing, including any deferred JIT compilation."""
+        width, height = parse_size(self.args.default_size, self.args.max_image_side)
         blank = Image.new("RGB", (width, height), (127, 127, 127))
         modes = [("t2i", None)]
         if self.supports_edit:
@@ -196,25 +187,6 @@ class FluxImageBackend:
                 time.perf_counter() - started,
             )
 
-    def _parse_size(self, size: str | None) -> tuple[int, int]:
-        raw = size or self.args.default_size
-        try:
-            width_str, height_str = raw.lower().split("x", 1)
-            width, height = int(width_str), int(height_str)
-        except ValueError as exc:
-            raise ValueError(f"Invalid size '{raw}', expected WxH") from exc
-        if width <= 0 or height <= 0:
-            raise ValueError(f"Invalid size '{raw}', must be positive")
-        if width % SIZE_MULTIPLE or height % SIZE_MULTIPLE:
-            raise ValueError(
-                f"Invalid size '{raw}', sides must be multiples of {SIZE_MULTIPLE}"
-            )
-        if max(width, height) > self.args.max_image_side:
-            raise ValueError(
-                f"Invalid size '{raw}', exceeds maximum side {self.args.max_image_side}"
-            )
-        return width, height
-
     def _run(
         self,
         prompt: str,
@@ -225,14 +197,14 @@ class FluxImageBackend:
         guidance_scale: float,
         seed: int | None,
     ) -> Image.Image:
-        kwargs: dict[str, Any] = dict(
-            prompt=prompt,
-            width=width,
-            height=height,
-            num_inference_steps=steps,
-            guidance_scale=guidance_scale,
-            output_type="pil",
-        )
+        kwargs: dict[str, Any] = {
+            "prompt": prompt,
+            "width": width,
+            "height": height,
+            "num_inference_steps": steps,
+            "guidance_scale": guidance_scale,
+            "output_type": "pil",
+        }
         if image is not None:
             kwargs["image"] = image
         if seed is not None:
@@ -270,7 +242,9 @@ class FluxImageBackend:
             if getattr(request, field) is not None:
                 raise InvalidArgument(f"{field} is not supported by this example")
         try:
-            width, height = self._parse_size(request.size)
+            width, height = parse_size(
+                request.size or self.args.default_size, self.args.max_image_side
+            )
         except ValueError as exc:
             raise InvalidArgument(str(exc)) from exc
         if request.n not in (None, 1):
@@ -305,9 +279,7 @@ class FluxImageBackend:
         reference: Image.Image | None = None
         if request.input_reference is not None:
             if not self.supports_edit:
-                raise InvalidArgument(
-                    "This diffusers build does not support reference images"
-                )
+                raise InvalidArgument("This pipeline does not support reference images")
             try:
                 reference = await self._image_loader.load_image(request.input_reference)
             except (ValueError, Image.DecompressionBombError) as exc:
@@ -372,11 +344,12 @@ async def _register_model(endpoint, model_name: str) -> None:
         )
         logger.info("Successfully registered model: %s", model_name)
     except Exception as e:
-        logger.error("Failed to register model: %s", e, exc_info=True)
+        logger.exception("Failed to register model")
         raise RuntimeError("Model registration failed") from e
 
 
 async def backend_worker(runtime: DistributedRuntime, args: argparse.Namespace) -> None:
+    """Initialize the pipeline, register the model, and serve image requests."""
     namespace_name = _get_worker_namespace()
     endpoint = runtime.endpoint(f"{namespace_name}.backend.generate")
     logger.info("Serving endpoint %s/backend/generate", namespace_name)
@@ -392,7 +365,7 @@ async def backend_worker(runtime: DistributedRuntime, args: argparse.Namespace) 
         await backend.close()
 
 
-def _parse_args() -> argparse.Namespace:
+def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="FLUX.2-klein diffusers worker for Dynamo (t2i + i2i)"
     )
@@ -400,7 +373,7 @@ def _parse_args() -> argparse.Namespace:
         "--model",
         "--model-path",
         dest="model",
-        default=DEFAULT_MODEL,
+        default=None,
         help=f"HuggingFace model path (default: {DEFAULT_MODEL})",
     )
     parser.add_argument(
@@ -416,15 +389,28 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--precision",
-        choices=("bf16", "nvfp4"),
-        default="bf16",
-        help="Transformer precision. nvfp4 needs Blackwell and torchao.",
+        choices=PRECISIONS,
+        default=None,
+        help=(
+            "Transformer precision. fp8 needs Ada or newer and torchao; "
+            "fp4 is an alias for nvfp4 and needs Blackwell and torchao. "
+            "The text encoder and VAE stay BF16."
+        ),
     )
-    parser.add_argument(
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument(
+        "--eager", action="store_true", help="Use eager inference for a baseline."
+    )
+    mode.add_argument(
+        "--artifact-dir",
+        type=Path,
+        help="Load an existing AI Tune artifact. Missing or incompatible artifacts fail startup; no tuning is performed.",
+    )
+    mode.add_argument(
         "--torch-compile",
         action="store_true",
         dest="torch_compile",
-        help="torch.compile the transformer forward (slower start, faster steady state).",
+        help="Compile the transformer forward with torch.compile.",
     )
     parser.add_argument(
         "--torch-compile-mode",
@@ -435,22 +421,55 @@ def _parse_args() -> argparse.Namespace:
         "--warmup",
         type=int,
         default=1,
-        help="Warmup iterations per mode (t2i, i2i) at startup; 0 disables.",
+        help="Warmup iterations per supported mode before readiness (0 disables warmup).",
     )
-    parser.add_argument("--default-size", default=DEFAULT_SIZE)
-    parser.add_argument(
-        "--default-num-inference-steps", type=int, default=DEFAULT_NUM_INFERENCE_STEPS
-    )
+    parser.add_argument("--default-size", default=None)
+    parser.add_argument("--default-num-inference-steps", type=int, default=None)
     parser.add_argument(
         "--default-guidance-scale", type=float, default=DEFAULT_GUIDANCE_SCALE
     )
-    parser.add_argument("--max-image-side", type=int, default=DEFAULT_MAX_IMAGE_SIDE)
+    parser.add_argument("--max-image-side", type=int, default=None)
     parser.add_argument(
         "--max-num-inference-steps",
         type=int,
         default=DEFAULT_MAX_NUM_INFERENCE_STEPS,
     )
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    defaults = {
+        "model": DEFAULT_MODEL,
+        "precision": "bf16",
+        "default_size": DEFAULT_SIZE,
+        "default_num_inference_steps": DEFAULT_NUM_INFERENCE_STEPS,
+        "max_image_side": DEFAULT_MAX_IMAGE_SIDE,
+    }
+    if args.artifact_dir:
+        from flux_artifacts import read_manifest
+
+        args.artifact_dir = args.artifact_dir.resolve()
+        manifest = args.manifest = read_manifest(args.artifact_dir)
+        defaults.update(
+            model=manifest["model"],
+            precision=manifest["precision"],
+            default_size=manifest["workload"]["size"],
+            default_num_inference_steps=manifest["workload"]["steps"],
+            max_image_side=manifest["workload"]["max_image_side"],
+        )
+        for field in ("model", "precision"):
+            value = getattr(args, field)
+            if field == "precision" and value == "nvfp4":
+                value = "fp4"
+            if value is not None and value != defaults[field]:
+                parser.error(
+                    f"--{field} does not match the artifact ({defaults[field]})"
+                )
+        if (
+            args.max_image_side is not None
+            and args.max_image_side > defaults["max_image_side"]
+        ):
+            parser.error("--max-image-side exceeds the artifact's recorded bounds")
+    for field, value in defaults.items():
+        if getattr(args, field) is None:
+            setattr(args, field, value)
     for name in (
         "max_image_side",
         "max_num_inference_steps",
@@ -460,6 +479,10 @@ def _parse_args() -> argparse.Namespace:
             parser.error(f"--{name.replace('_', '-')} must be > 0")
     if args.warmup < 0:
         parser.error("--warmup must be >= 0")
+    try:
+        parse_size(args.default_size, args.max_image_side)
+    except ValueError as error:
+        parser.error(str(error))
     if args.default_num_inference_steps > args.max_num_inference_steps:
         parser.error(
             "--default-num-inference-steps must not exceed --max-num-inference-steps"
@@ -468,6 +491,7 @@ def _parse_args() -> argparse.Namespace:
 
 
 async def main(args: argparse.Namespace) -> None:
+    """Select the discovery backend and start the Dynamo image worker."""
     loop = asyncio.get_running_loop()
     discovery_backend = args.discovery_backend or os.environ.get(
         "DYN_DISCOVERY_BACKEND"
